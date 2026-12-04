@@ -1427,3 +1427,25 @@ input[type=file]::file-selector-button:hover{background:#ffd166}
 .conversation-composer textarea{min-height:44px!important;max-height:90px!important}
 .conversation-composer .chat-attachment-hint{font-size:10px!important;margin:0!important}
 .conversation-composer .btn{min-height:36px!important;height:36px!important;padding:7px 13px!important;font-size:12px!important}
+
+/* Seção Processos */
+.status-purple{background:#efe9fb;color:#4b2a8a;border:1px solid #c9b6ee}
+.process-table-wrap{overflow-x:auto;border:1px solid #dfe6eb;border-radius:12px;background:#fff;margin:0 0 18px}
+.process-table{width:100%;border-collapse:collapse;font-size:.88rem}
+.process-table th{text-align:left;font-size:.72rem;letter-spacing:.04em;text-transform:uppercase;color:#526170;background:#f6f8fa;padding:10px 12px;border-bottom:1px solid #dfe6eb;white-space:nowrap}
+.process-table td{padding:11px 12px;border-top:1px solid #edf1f4;vertical-align:top}
+.process-table tbody tr:first-child td{border-top:0}
+.process-table tbody tr:hover td{background:#fafcfd}
+.process-table small{display:block;color:#66737f;margin-top:2px;line-height:1.35}
+.process-number{font-weight:700;white-space:nowrap}
+.process-flags{display:block;margin-top:3px}
+.process-flags .status-badge{margin:2px 4px 0 0}
+.process-meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px 18px;margin:12px 0}
+.process-meta dt{font-size:.72rem;text-transform:uppercase;letter-spacing:.04em;color:#66737f}
+.process-meta dd{margin:2px 0 0;font-weight:600;color:#123750;overflow-wrap:anywhere}
+.process-timeline{list-style:none;margin:8px 0 0 6px;padding:0 0 0 20px;border-left:2px solid #d3dde5}
+.process-timeline li{position:relative;padding:0 0 15px}
+.process-timeline li:before{content:"";position:absolute;left:-27px;top:5px;width:10px;height:10px;border-radius:50%;background:#2c7fb2;border:2px solid #fff;box-shadow:0 0 0 1px #2c7fb2}
+.process-timeline time{display:block;font-size:.76rem;color:#66737f}
+.process-timeline strong{color:#123750}
+.process-timeline small{display:block;color:#66737f;margin-top:2px}

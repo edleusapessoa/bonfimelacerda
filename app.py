@@ -163,7 +163,164 @@ def migrate_appointments_nullable(c):
     c.execute('CREATE INDEX IF NOT EXISTS idx_appointments_status ON appointments(status,when_at)')
 
 
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 27
+
+PROCESS_SITUATIONS = ('Em andamento', 'Concluso', 'Intimação com prazo', 'Em recurso', 'Suspenso', 'Arquivado')
+PROCESS_SITUATION_TONES = {'Em andamento': 'yellow', 'Concluso': 'blue', 'Intimação com prazo': 'red', 'Em recurso': 'purple', 'Suspenso': 'gray', 'Arquivado': 'gray'}
+PROCESS_SYSTEMS = ('PJe TJCE 1º grau', 'PJe TJCE 2º grau', 'PJe TJPI 1º grau', 'PJe TJPI 2º grau', 'PJe TRF1', 'PJe TRF5', 'PJe TRT7', 'PJe TRT22', 'PJe Justiça Federal', 'e-SAJ', 'Projudi', 'Outro')
+PROCESS_THEME_RULES = (
+    ('PASEP', 'text', r'PASEP'),
+    ('Aposentadoria / previdenciário', 'text', r'APOSENTAD|PENSAO|PREVIDENC|BENEFICIO|AUXILIO'),
+    ('Servidor público / verbas', 'text', r'NATALINA|13O SALARIO|FRUICAO|GOZO|PISO SALARIAL|CONVERSAO EM PECUNIA|SALARIO-FAMILIA|REINTEGRACAO|READMISSAO|ADICIONAL|FERIAS|PAGAMENTO ATRASADO|TRABALHISTA'),
+    ('Contra o município', 'defendant', r'MUNICIPIO|PREFEITURA|CAMARA MUNICIPAL|FUNDO MUNICIPAL'),
+    ('Bancário / consumo', 'text', r'LIBERACAO DE CONTA|CONTRATOS BANCARIOS|CHEQUE|DESCONTOS INDEVIDOS|INADIMPLENTES'),
+    ('Indenização', 'text', r'INDENIZACAO POR DANO|DANO MORAL|DANO MATERIAL|PERDAS E DANOS'),
+    ('Família e sucessões', 'text', r'INVENTARIO|PATERNIDADE|DISSOLUCAO|ALIMENTOS|GUARDA|DIVORCIO'),
+    ('Tributário / fiscal', 'text', r'ICMS|IPTU|DIVIDA ATIVA|EXECUCAO FISCAL|IMPOSTO|TRIBUT'),
+    ('Posse / propriedade', 'text', r'REIVINDICACAO|ESBULHO|IMISSAO|DESPESAS CONDOMINIAIS|POSSE'),
+)
+PROCESS_THEMES = tuple(rule[0] for rule in PROCESS_THEME_RULES)
+
+
+def process_themes_from_row(subject, class_name, defendant, plaintiff=''):
+    text = ascii_upper(str(subject or '') + ' ' + str(class_name or ''))
+    party = ascii_upper(defendant)
+    found = [name for name, scope, pattern in PROCESS_THEME_RULES if re.search(pattern, party if scope == 'defendant' else text)]
+    return process_themes_join(found)
+
+
+def process_themes_join(items):
+    items = [i for i in items if i]
+    return '|' + '|'.join(items) + '|' if items else ''
+
+
+def process_theme_list(value):
+    return [i for i in str(value or '').split('|') if i]
+PROCESS_MOVEMENT_KINDS = ('Distribuição', 'Citação', 'Contestação', 'Réplica', 'Saneamento', 'Audiência', 'Sentença', 'Recurso / acórdão', 'Intimação', 'Juntada de petição', 'Cumprimento de sentença', 'Penhora / levantamento', 'Remessa / redistribuição', 'Arquivamento', 'Outros')
+PROCESS_KIND_SITUATION = {'Intimação': 'Intimação com prazo', 'Recurso / acórdão': 'Em recurso', 'Arquivamento': 'Arquivado'}
+PROCESS_OWN_CAUSE_RE = re.compile(r'JOAO ALVES DE LACERDA|JOATAN BO[MN]FIM LACERDA|ROZARIA NETA BO[MN]FIM LACERDA')
+
+
+def ascii_upper(value):
+    return ''.join(ch for ch in unicodedata.normalize('NFKD', str(value or '')) if not unicodedata.combining(ch)).upper()
+
+
+def process_situation_from_text(text):
+    t = str(text or '').lower()
+    if 'arquivado definitivamente' in t or 'arquivamento' in t:
+        return 'Arquivado'
+    if 'grau de recurso' in t or 'instância superior' in t:
+        return 'Em recurso'
+    if 'concluso' in t:
+        return 'Concluso'
+    if re.search(r'intima|publicad|disponibilizado no dj', t):
+        return 'Intimação com prazo'
+    return 'Em andamento'
+
+
+def process_kind_from_text(text):
+    t = str(text or '').lower()
+    rules = (
+        ('Arquivamento', r'arquiv'), ('Recurso / acórdão', r'recurso|instância superior|acórdão|acordao'),
+        ('Sentença', r'senten'), ('Audiência', r'audi[êe]ncia'), ('Intimação', r'intima|publicad|disponibilizado no dj'),
+        ('Remessa / redistribuição', r'redistribu|remessa|remetidos|incompet'), ('Distribuição', r'distribu'),
+        ('Contestação', r'contesta'), ('Réplica', r'réplica|replica'), ('Saneamento', r'saneamento'), ('Citação', r'cita[çc]'),
+        ('Cumprimento de sentença', r'cumprimento'), ('Penhora / levantamento', r'penhora|levantamento|alvar'),
+        ('Juntada de petição', r'juntada'),
+    )
+    for kind, pattern in rules:
+        if re.search(pattern, t):
+            return kind
+    return 'Outros'
+
+
+def process_badge(situation):
+    return '<span class="status-badge status-' + PROCESS_SITUATION_TONES.get(situation, 'gray') + '">' + esc(situation) + '</span>'
+
+
+def process_rows(c, user):
+    base = "SELECT p.*,u.name AS client_name,ru.name AS responsible_name FROM processes p LEFT JOIN users u ON u.id=p.client_id LEFT JOIN users ru ON ru.id=p.responsible_id WHERE p.deleted_at=''"
+    if user['role'] == 'admin' or is_lawyer(user):
+        return c.execute(base + ' ORDER BY p.last_movement_at DESC,p.id DESC').fetchall()
+    return c.execute(base + ' AND p.responsible_id=? ORDER BY p.last_movement_at DESC,p.id DESC', (user['id'],)).fetchall()
+
+
+def process_can_view(user, row):
+    return bool(user and row and (user['role'] == 'admin' or is_lawyer(user) or row['responsible_id'] == user['id']))
+
+
+def process_can_edit(c, user, row):
+    return process_can_view(user, row) and has_permission(c, user, 'manage_cases')
+
+
+def add_process_movement(c, process, moved_at, kind, description, source, actor_id, situation=''):
+    movement_id = c.execute('INSERT INTO process_movements(process_id,moved_at,kind,description,source,actor_id) VALUES(?,?,?,?,?,?)', (process['id'], moved_at, kind, description, source, actor_id)).lastrowid
+    new_situation = situation or PROCESS_KIND_SITUATION.get(kind, '')
+    newest = (process['last_movement_at'] or '') <= moved_at
+    sets, args = ['updated=CURRENT_TIMESTAMP'], []
+    if newest:
+        sets += ['last_movement_at=?', 'last_movement=?']
+        args += [moved_at, (kind + (' — ' + description if description else ''))[:400]]
+    if new_situation and (newest or situation):
+        sets.append('situation=?')
+        args.append(new_situation)
+    c.execute('UPDATE processes SET ' + ','.join(sets) + ' WHERE id=?', args + [process['id']])
+    return movement_id
+
+
+def _br_to_iso(value):
+    match = re.match(r'\s*(\d{2})/(\d{2})/(\d{4})(?:\s+(\d{2}):(\d{2}))?', str(value or ''))
+    if not match:
+        return ''
+    day, month, year, hour, minute = match.groups()
+    return f'{year}-{month}-{day} {hour}:{minute}' if hour else f'{year}-{month}-{day}'
+
+
+def import_process_rows(c, rows, actor_id=None, source='importado', court_system='PJe TJCE 1º grau', degree='1º grau', lawyer_profile='', responsible_id=None):
+    """Importa/atualiza processos a partir das linhas do CSV de controle. Idempotente pelo número CNJ."""
+    stats = {'novos': 0, 'atualizados': 0, 'sem_mudanca': 0}
+    for row in rows:
+        number = str(row.get('Número do processo', '')).strip()
+        if not number:
+            continue
+        raw_last = str(row.get('Última movimentação', '')).strip()
+        moved_at = _br_to_iso(raw_last) or _br_to_iso(row.get('Data última movimentação', ''))
+        description = raw_last.split(' - ', 1)[1].strip() if ' - ' in raw_last else raw_last
+        situation = process_situation_from_text(description)
+        plaintiff, defendant = str(row.get('Autor(es)', '')).strip(), str(row.get('Réu(s)', '')).strip()
+        own_cause = 1 if PROCESS_OWN_CAUSE_RE.search(ascii_upper(plaintiff + ' ' + defendant)) else 0
+        priority = 1 if str(row.get('Prioritário', '')).strip().lower() in ('sim', '1', 'true') else 0
+        distributed = _br_to_iso(row.get('Distribuído em', ''))
+        existing = c.execute('SELECT * FROM processes WHERE case_number=?', (number,)).fetchone()
+        if not existing:
+            linked = c.execute("SELECT id,client_id,responsible_id FROM cases WHERE case_number=? AND deleted_at=''", (number,)).fetchone()
+            process_id = c.execute("INSERT INTO processes(case_number,court_system,degree,city,jurisdiction,vara,class_name,subject,plaintiff,defendant,client_id,case_id,lawyer_profile,responsible_id,situation,priority,own_cause,distributed_at,source,created_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+                number, court_system, degree, str(row.get('Cidade', '')).strip(), str(row.get('Comarca/Jurisdição', '')).strip(), str(row.get('Vara/Órgão', '')).strip(), str(row.get('Classe', '')).strip(), str(row.get('Assunto', '')).strip(), plaintiff, defendant,
+                linked['client_id'] if linked else None, linked['id'] if linked else None, lawyer_profile, (linked['responsible_id'] if linked and linked['responsible_id'] else responsible_id) or None, situation, priority, own_cause, distributed, source, actor_id)).lastrowid
+            c.execute('UPDATE processes SET themes=? WHERE id=?', (process_themes_from_row(str(row.get('Assunto', '')), str(row.get('Classe', '')), defendant), process_id))
+            created = c.execute('SELECT * FROM processes WHERE id=?', (process_id,)).fetchone()
+            if distributed:
+                add_process_movement(c, created, distributed, 'Distribuição', '', source, actor_id)
+            if moved_at:
+                created = c.execute('SELECT * FROM processes WHERE id=?', (process_id,)).fetchone()
+                add_process_movement(c, created, moved_at, process_kind_from_text(description), description, source, actor_id, situation)
+            stats['novos'] += 1
+            continue
+        changed = False
+        if moved_at and moved_at > (existing['last_movement_at'] or ''):
+            if not c.execute('SELECT 1 FROM process_movements WHERE process_id=? AND moved_at=? AND description=?', (existing['id'], moved_at, description)).fetchone():
+                add_process_movement(c, existing, moved_at, process_kind_from_text(description), description, source, actor_id, situation)
+                changed = True
+        if priority != existing['priority'] or own_cause != existing['own_cause']:
+            c.execute('UPDATE processes SET priority=?,own_cause=?,updated=CURRENT_TIMESTAMP WHERE id=?', (priority, own_cause, existing['id']))
+            changed = True
+        if not existing['themes_manual']:
+            themes = process_themes_from_row(existing['subject'], existing['class_name'], existing['defendant'])
+            if themes != (existing['themes'] or ''):
+                c.execute('UPDATE processes SET themes=? WHERE id=?', (themes, existing['id']))
+                changed = True
+        stats['atualizados' if changed else 'sem_mudanca'] += 1
+    return stats
 
 
 def schema_version():
@@ -204,6 +361,93 @@ def backup_before_migration(current_version):
         except Exception:
             pass
     return target
+
+
+def process_form_fields(row, staff, clients):
+    def val(key, default=''):
+        return row[key] if row is not None and row[key] is not None else default
+
+    def options(items, current):
+        return ''.join('<option' + (' selected' if item == current else '') + '>' + esc(item) + '</option>' for item in items)
+
+    systems = list(PROCESS_SYSTEMS)
+    current_system = val('court_system', 'PJe TJCE 1º grau')
+    if current_system not in systems:
+        systems.append(current_system)
+    client_options = '<option value="">Sem cliente vinculado</option>' + ''.join('<option value="' + str(x['id']) + '"' + (' selected' if val('client_id') == x['id'] else '') + '>' + esc(x['name']) + '</option>' for x in clients)
+    staff_options = '<option value="">Não atribuído</option>' + ''.join('<option value="' + str(x['id']) + '"' + (' selected' if val('responsible_id') == x['id'] else '') + '>' + esc(x['name']) + '</option>' for x in staff)
+    return (
+        input_field('Número do processo (CNJ)', 'case_number', val('case_number'))
+        + '<label>Sistema<select name="court_system">' + options(systems, current_system) + '</select></label>'
+        + input_field('Grau', 'degree', val('degree', '1º grau'), required=False)
+        + input_field('Comarca / jurisdição', 'jurisdiction', val('jurisdiction'), required=False)
+        + input_field('Cidade', 'city', val('city'), required=False)
+        + input_field('Vara / órgão', 'vara', val('vara'), required=False)
+        + input_field('Classe', 'class_name', val('class_name'), required=False)
+        + input_field('Assunto', 'subject', val('subject'), required=False)
+        + input_field('Autor(es)', 'plaintiff', val('plaintiff'), required=False)
+        + input_field('Réu(s)', 'defendant', val('defendant'), required=False)
+        + '<label>Cliente vinculado<select name="client_id">' + client_options + '</select></label>'
+        + '<label>Responsável no escritório<select name="responsible_id">' + staff_options + '</select></label>'
+        + input_field('Advogado / perfil do tribunal', 'lawyer_profile', val('lawyer_profile'), required=False)
+        + '<label>Situação<select name="situation">' + options(PROCESS_SITUATIONS, val('situation', 'Em andamento')) + '</select></label>'
+        + input_field('Distribuído em', 'distributed_date', str(val('distributed_at'))[:10], 'date', required=False)
+        + '<fieldset class="check-group"><legend>Temas (para filtrar)</legend>' + ''.join('<label class="check"><input type="checkbox" name="theme_' + str(i) + '" value="1"' + (' checked' if name in process_theme_list(val('themes')) else '') + '> ' + esc(name) + '</label>' for i, name in enumerate(PROCESS_THEMES)) + '</fieldset>'
+        + '<label class="check"><input type="checkbox" name="priority" value="1"' + (' checked' if val('priority') else '') + '> Processo prioritário</label>'
+        + '<label class="check"><input type="checkbox" name="own_cause" value="1"' + (' checked' if val('own_cause') else '') + '> Causa própria (parte do escritório)</label>'
+        + '<label>Observações<textarea name="notes" maxlength="4000">' + esc(val('notes')) + '</textarea></label>'
+    )
+
+
+def process_clean_fields(handler, c, user, fields, current=None):
+    number = text_field(fields, 'case_number', 60, True, 'número do processo')
+    if len(number) < 5:
+        raise ValidationError('Informe o número completo do processo.')
+    situation = str(fields.get('situation', 'Em andamento')).strip() or 'Em andamento'
+    if situation not in PROCESS_SITUATIONS:
+        raise ValidationError('Situação inválida.')
+    distributed = str(fields.get('distributed_date', '')).strip()
+    if distributed:
+        try:
+            datetime.datetime.strptime(distributed, '%Y-%m-%d')
+        except ValueError:
+            raise ValidationError('Data de distribuição inválida.')
+    client_id = to_int(fields, 'client_id', required=False) or None
+    if client_id and not handler.can_manage(c, user, client_id):
+        raise ValidationError('Cliente inválido.')
+    case_id = current['case_id'] if current is not None else None
+    linked = c.execute("SELECT id,client_id FROM cases WHERE case_number=? AND deleted_at=''", (number,)).fetchone()
+    if linked and (not client_id or linked['client_id'] == client_id):
+        case_id, client_id = linked['id'], linked['client_id']
+    elif case_id and client_id and not c.execute("SELECT 1 FROM cases WHERE id=? AND client_id=? AND deleted_at=''", (case_id, client_id)).fetchone():
+        case_id = None
+    responsible_id = to_int(fields, 'responsible_id', required=False) or None
+    if user['role'] == 'staff':
+        responsible_id = current['responsible_id'] if current is not None and current['responsible_id'] else user['id']
+    elif responsible_id and not c.execute("SELECT 1 FROM users WHERE id=? AND role IN ('staff','admin') AND active=1 AND deleted_at=''", (responsible_id,)).fetchone():
+        raise ValidationError('Responsável inválido.')
+    return {
+        'case_number': number,
+        'court_system': text_field(fields, 'court_system', 60),
+        'degree': text_field(fields, 'degree', 40),
+        'city': text_field(fields, 'city', 80),
+        'jurisdiction': text_field(fields, 'jurisdiction', 120),
+        'vara': text_field(fields, 'vara', 160),
+        'class_name': text_field(fields, 'class_name', 80),
+        'subject': text_field(fields, 'subject', 160),
+        'plaintiff': text_field(fields, 'plaintiff', 400),
+        'defendant': text_field(fields, 'defendant', 400),
+        'client_id': client_id,
+        'case_id': case_id,
+        'lawyer_profile': text_field(fields, 'lawyer_profile', 120),
+        'responsible_id': responsible_id,
+        'situation': situation,
+        'priority': 1 if str(fields.get('priority', '')) == '1' else 0,
+        'own_cause': 1 if str(fields.get('own_cause', '')) == '1' else 0,
+        'distributed_at': distributed,
+        'notes': text_field(fields, 'notes', 4000),
+        'themes': process_themes_join([name for i, name in enumerate(PROCESS_THEMES) if str(fields.get('theme_' + str(i), '')) == '1']),
+    }
 
 
 def init():
@@ -250,6 +494,11 @@ CREATE TABLE IF NOT EXISTS team_chat_reads(message_id INTEGER NOT NULL REFERENCE
 CREATE TABLE IF NOT EXISTS team_chat_mentions(id INTEGER PRIMARY KEY,message_id INTEGER NOT NULL REFERENCES team_chat_messages(id) ON DELETE CASCADE,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,UNIQUE(message_id,user_id));
 CREATE TABLE IF NOT EXISTS task_collaborators(id INTEGER PRIMARY KEY,task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,created TEXT DEFAULT CURRENT_TIMESTAMP,UNIQUE(task_id,user_id));
 CREATE TABLE IF NOT EXISTS task_subtasks(id INTEGER PRIMARY KEY,task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,title TEXT NOT NULL,completed INTEGER NOT NULL DEFAULT 0,created TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS processes(id INTEGER PRIMARY KEY,case_number TEXT NOT NULL UNIQUE,court_system TEXT DEFAULT '',degree TEXT DEFAULT '1º grau',city TEXT DEFAULT '',jurisdiction TEXT DEFAULT '',vara TEXT DEFAULT '',class_name TEXT DEFAULT '',subject TEXT DEFAULT '',plaintiff TEXT DEFAULT '',defendant TEXT DEFAULT '',client_id INTEGER REFERENCES users(id),case_id INTEGER REFERENCES cases(id),lawyer_profile TEXT DEFAULT '',responsible_id INTEGER REFERENCES users(id),situation TEXT NOT NULL DEFAULT 'Em andamento',priority INTEGER NOT NULL DEFAULT 0,own_cause INTEGER NOT NULL DEFAULT 0,distributed_at TEXT DEFAULT '',last_movement_at TEXT DEFAULT '',last_movement TEXT DEFAULT '',notes TEXT DEFAULT '',source TEXT DEFAULT 'manual',created_by INTEGER REFERENCES users(id),deleted_at TEXT DEFAULT '',deleted_by INTEGER,created TEXT DEFAULT CURRENT_TIMESTAMP,updated TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS process_movements(id INTEGER PRIMARY KEY,process_id INTEGER NOT NULL REFERENCES processes(id) ON DELETE CASCADE,moved_at TEXT NOT NULL,kind TEXT NOT NULL DEFAULT 'Outros',description TEXT DEFAULT '',source TEXT DEFAULT 'manual',actor_id INTEGER REFERENCES users(id),task_id INTEGER REFERENCES tasks(id),created TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE INDEX IF NOT EXISTS idx_processes_situation ON processes(situation,last_movement_at);
+CREATE INDEX IF NOT EXISTS idx_processes_city ON processes(city);
+CREATE INDEX IF NOT EXISTS idx_process_movements_process ON process_movements(process_id,moved_at);
 CREATE INDEX IF NOT EXISTS idx_message_attachments_message ON message_attachments(message_id);
 CREATE INDEX IF NOT EXISTS idx_message_mentions_user ON message_mentions(user_id,message_id);
 CREATE INDEX IF NOT EXISTS idx_guest_sessions_token ON guest_sessions(token_hash);
@@ -273,6 +522,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_dedupe ON notifications(user
         ensure_column(c, 'users', 'created_by', 'INTEGER')
         ensure_column(c, 'users', 'owner_staff_id', 'INTEGER')
         ensure_column(c, 'users', 'deleted_at', "TEXT DEFAULT ''")
+        ensure_column(c, 'processes', 'themes', "TEXT DEFAULT ''")
+        ensure_column(c, 'processes', 'themes_manual', 'INTEGER NOT NULL DEFAULT 0')
         ensure_column(c, 'users', 'deleted_by', 'INTEGER')
         ensure_column(c, 'users', 'totp_secret', "TEXT DEFAULT ''")
         ensure_column(c, 'users', 'totp_enabled', 'INTEGER NOT NULL DEFAULT 0')
@@ -1935,8 +2186,8 @@ class Handler(BaseHTTPRequestHandler):
             can_documents = has_permission(c, user, 'manage_documents')
         admin = user['role'] == 'admin'
         home = '/admin' if admin else '/advogado'
-        primary = [(home, 'Visão geral' if admin else 'Meu painel', 'home'), ('/admin/clientes', 'Clientes', 'clients'), ('/admin/casos', 'Casos', 'cases')]
-        attendance = [('/admin/mensagens', 'Conversas com clientes', 'messages', str(unread) if unread else ''), ('/admin/chats', 'Chat ao vivo', 'messages', str(guest_unread) if guest_unread else ''), ('/admin/solicitacoes', 'Solicitações', 'messages')]
+        primary = [(home, 'Visão geral' if admin else 'Meu painel', 'home'), ('/admin/clientes', 'Clientes', 'clients'), ('/admin/casos', 'Casos', 'cases'), ('/admin/processos', 'Processos', 'tasks')]
+        attendance =[('/admin/mensagens', 'Conversas com clientes', 'messages', str(unread) if unread else ''), ('/admin/chats', 'Chat ao vivo', 'messages', str(guest_unread) if guest_unread else ''), ('/admin/solicitacoes', 'Solicitações', 'messages')]
         if is_super(user):
             attendance.append(('/admin/contatos', 'Contatos do site', 'support', str(new_contacts) if new_contacts else ''))
         agenda_links = [('/admin/compromissos', 'Agenda', 'calendar'), ('/admin/atualizacoes', 'Atualizações', 'updates')]
@@ -1949,7 +2200,7 @@ class Handler(BaseHTTPRequestHandler):
         config = [('/admin/permissoes', 'Permissões', 'shield'), ('/admin/seguranca', 'Segurança', 'shield'), ('/admin/auditoria', 'Auditoria', 'report'), ('/admin/lixeira', 'Lixeira', 'trash')] if is_super(user) else []
 
         def is_active(href):
-            return path == href or (href == home and path == '/admin' and not admin) or (href == '/admin/mensagens' and path.startswith('/conversas/')) or (href != home and href != '/admin' and path.startswith(href))
+            return path == href or (href == '/admin/processos' and path.startswith('/admin/processo')) or (href == home and path == '/admin' and not admin) or (href == '/admin/mensagens' and path.startswith('/conversas/')) or (href != home and href != '/admin' and path.startswith(href))
 
         def link(item, nested=False):
             href, label, icon = item[:3]
@@ -2294,8 +2545,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def admin_nav(self, user):
         home = '/advogado' if user['role'] == 'staff' else '/admin'
-        links = [f'<a href="{home}">Painel</a>', '<a href="/admin/clientes">Clientes</a>', '<a href="/admin/casos">Casos</a>', '<a href="/admin/mensagens">Conversas</a>', '<a href="/admin/arquivos">Documentos</a>', '<a href="/admin/compromissos">Agenda</a>']
-        more = ['<a href="/admin/solicitacoes">Solicitações</a>', '<a href="/admin/pendencias">Pendências</a>', '<a href="/admin/atualizacoes">Atualizações</a>', '<a href="/admin/conteudos">Conteúdos</a>', '<a href="/admin/faq">FAQ</a>', '<a href="/admin/relatorios">Relatórios</a>']
+        links = [f'<a href="{home}">Painel</a>', '<a href="/admin/clientes">Clientes</a>', '<a href="/admin/casos">Casos</a>', '<a href="/admin/processos">Processos</a>', '<a href="/admin/mensagens">Conversas</a>', '<a href="/admin/arquivos">Documentos</a>', '<a href="/admin/compromissos">Agenda</a>']
+        more =['<a href="/admin/solicitacoes">Solicitações</a>', '<a href="/admin/pendencias">Pendências</a>', '<a href="/admin/atualizacoes">Atualizações</a>', '<a href="/admin/conteudos">Conteúdos</a>', '<a href="/admin/faq">FAQ</a>', '<a href="/admin/relatorios">Relatórios</a>']
         if is_super(user):
             more += ['<a href="/admin/usuarios">Usuários</a>', '<a href="/admin/permissoes">Permissões</a>', '<a href="/admin/seguranca">Segurança</a>', '<a href="/admin/configuracoes">Configurações</a>', '<a href="/admin/auditoria">Auditoria</a>', '<a href="/admin/lixeira">Lixeira</a>', '<a href="/admin/contatos">Contatos</a>']
         return '<nav class="admin-nav" aria-label="Navegação administrativa">' + ''.join(links) + '<details class="admin-nav-more"><summary>Mais opções</summary><div>' + ''.join(more) + '</div></details></nav>'
@@ -3629,6 +3880,108 @@ class Handler(BaseHTTPRequestHandler):
             filters = '<form method="get" action="/admin/casos" class="admin-filters">' + client_hidden + '<label>Buscar caso<input type="search" name="q" value="' + esc(term) + '" placeholder="Cliente, título ou número"></label><label>Situação<select name="status">' + status_filter + '</select></label><label>Responsável<select name="responsavel">' + owner_filter + '</select></label><button class="btn" type="submit">Filtrar</button><a class="text-link" href="/admin/casos">Limpar</a></form>'
             content = '<section class="wrap section admin-workspace">' + self.admin_nav(user) + '<h1>Casos</h1><p class="muted">Consulte os atendimentos do escritório. As alterações seguem as permissões de cada responsável.</p>' + create_html + filters + '<h2>Casos do escritório <small class="result-count">' + str(total) + '</small></h2>' + (''.join(blocks) or '<p>Nenhum caso encontrado.</p>') + pagination + '</section>'
             return self.page('Casos', content, user)
+        if path == '/admin/processos':
+            if not user or user['role'] not in ('admin', 'staff'):
+                return self.forbidden()
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            term = query.get('q', [''])[0].strip()[:150]
+            situation = query.get('situacao', ['ativos'])[0]
+            city_filter = query.get('cidade', [''])[0]
+            profile_filter = query.get('advogado', [''])[0]
+            system_filter = query.get('sistema', [''])[0]
+            theme_filter = query.get('tema', [''])[0]
+            only_priority = query.get('prioridade', [''])[0] == '1'
+            only_own = query.get('propria', [''])[0] == '1'
+            with db() as c:
+                rows = process_rows(c, user)
+                can_edit = has_permission(c, user, 'manage_cases')
+                staff_only = c.execute("SELECT id,name FROM users WHERE role IN ('staff','admin') AND active=1 AND deleted_at='' ORDER BY name").fetchall() if can_edit else []
+                clients = self.scoped_clients(c, user) if can_edit else []
+            counts = {name: sum(1 for r in rows if r['situation'] == name) for name in PROCESS_SITUATIONS}
+            active_total = len(rows) - counts['Arquivado']
+            kpi_defs = [('Conclusos ao juiz', counts['Concluso'], 'blue', 'Concluso', 'cases'), ('Intimações com prazo', counts['Intimação com prazo'], 'red', 'Intimação com prazo', 'tasks'), ('Em recurso', counts['Em recurso'], 'lavender', 'Em recurso', 'report'), ('Em andamento', counts['Em andamento'], 'yellow', 'Em andamento', 'cases'), ('Ativos (sem arquivados)', active_total, 'green', 'ativos', 'shield')]
+            kpi_html = ''.join('<a class="panel-kpi tone-' + tone + '" href="/admin/processos?situacao=' + urllib.parse.quote(key) + '"><span class="panel-kpi-icon">' + panel_icon(icon) + '</span><span class="panel-kpi-value">' + str(value) + '</span><span class="panel-kpi-label">' + esc(label) + '</span><span class="panel-kpi-action">Ver processos →</span></a>' for label, value, tone, key, icon in kpi_defs)
+            filtered = rows
+            if situation == 'ativos':
+                filtered = [r for r in filtered if r['situation'] != 'Arquivado']
+            elif situation in PROCESS_SITUATIONS:
+                filtered = [r for r in filtered if r['situation'] == situation]
+            if city_filter:
+                filtered = [r for r in filtered if r['city'] == city_filter]
+            if profile_filter:
+                filtered = [r for r in filtered if r['lawyer_profile'] == profile_filter]
+            if system_filter:
+                filtered = [r for r in filtered if r['court_system'] == system_filter]
+            if theme_filter == '__sem':
+                filtered = [r for r in filtered if not process_theme_list(r['themes'])]
+            elif theme_filter:
+                filtered = [r for r in filtered if theme_filter in process_theme_list(r['themes'])]
+            if only_priority:
+                filtered = [r for r in filtered if r['priority']]
+            if only_own:
+                filtered = [r for r in filtered if r['own_cause']]
+            if term:
+                needle = ascii_upper(term)
+                filtered = [r for r in filtered if needle in ascii_upper(' '.join(str(r[k] or '') for k in ('case_number', 'plaintiff', 'defendant', 'vara', 'city', 'jurisdiction', 'subject', 'class_name', 'client_name', 'last_movement')))]
+            page_rows, pagination, total = self.paginate_rows(filtered, per=20)
+            situation_options = '<option value="ativos"' + (' selected' if situation == 'ativos' else '') + '>Ativos (sem arquivados)</option><option value="todas"' + (' selected' if situation == 'todas' else '') + '>Todas</option>' + ''.join('<option' + (' selected' if situation == name else '') + '>' + esc(name) + '</option>' for name in PROCESS_SITUATIONS)
+            city_options = '<option value="">Todas</option>' + ''.join('<option' + (' selected' if city_filter == name else '') + '>' + esc(name) + '</option>' for name in sorted({r['city'] for r in rows if r['city']}))
+            profile_options = '<option value="">Todos</option>' + ''.join('<option' + (' selected' if profile_filter == name else '') + '>' + esc(name) + '</option>' for name in sorted({r['lawyer_profile'] for r in rows if r['lawyer_profile']}))
+            system_options = '<option value="">Todos</option>' + ''.join('<option' + (' selected' if system_filter == name else '') + '>' + esc(name) + '</option>' for name in sorted({r['court_system'] for r in rows if r['court_system']}))
+            theme_counts = {name: sum(1 for r in rows if name in process_theme_list(r['themes'])) for name in PROCESS_THEMES}
+            theme_options = '<option value="">Todos</option>' + ''.join('<option value="' + esc(name) + '"' + (' selected' if theme_filter == name else '') + '>' + esc(name) + ' (' + str(theme_counts[name]) + ')</option>' for name in PROCESS_THEMES if theme_counts[name] or theme_filter == name) + '<option value="__sem"' + (' selected' if theme_filter == '__sem' else '') + '>Sem tema</option>'
+            filters = '<form method="get" action="/admin/processos" class="admin-filters"><label>Buscar<input type="search" name="q" value="' + esc(term) + '" placeholder="Número, parte, vara ou assunto"></label><label>Situação<select name="situacao">' + situation_options + '</select></label><label>Sistema<select name="sistema">' + system_options + '</select></label><label>Tema<select name="tema">' + theme_options + '</select></label><label>Cidade<select name="cidade">' + city_options + '</select></label><label>Advogado / perfil<select name="advogado">' + profile_options + '</select></label><label class="check"><input type="checkbox" name="prioridade" value="1"' + (' checked' if only_priority else '') + '> Só prioritários</label><label class="check"><input type="checkbox" name="propria" value="1"' + (' checked' if only_own else '') + '> Só causa própria</label><button class="btn" type="submit">Filtrar</button><a class="text-link" href="/admin/processos">Limpar</a></form>'
+            body_rows = []
+            for r in page_rows:
+                flags = ''
+                if r['priority']:
+                    flags += '<span class="status-badge status-yellow">Prioritário</span>'
+                if r['own_cause']:
+                    flags += '<span class="status-badge status-gray">Causa própria</span>'
+                last_text = esc((r['last_movement'] or '')[:110]) + ('…' if len(r['last_movement'] or '') > 110 else '')
+                body_rows.append('<tr><td><a class="process-number text-link" href="/admin/processo?process_id=' + str(r['id']) + '">' + esc(r['case_number']) + '</a><small>' + esc(' · '.join(x for x in (r['class_name'], r['subject']) if x)) + '</small><span class="process-flags">' + ''.join('<span class="status-badge status-blue">' + esc(t) + '</span>' for t in process_theme_list(r['themes'])) + '</span><small>' + esc(r['court_system'] or '') + '</small></td><td>' + esc(r['city'] or '—') + '<small>' + esc(r['vara'] or '') + '</small></td><td>' + esc(r['plaintiff'] or '—') + '<small>x ' + esc(r['defendant'] or '—') + '</small></td><td>' + process_badge(r['situation']) + '<span class="process-flags">' + flags + '</span></td><td>' + esc(fmt_when(r['last_movement_at']) if r['last_movement_at'] else '—') + '<small>' + last_text + '</small></td><td>' + esc(r['responsible_name'] or r['lawyer_profile'] or '—') + '</td></tr>')
+            table = '<div class="process-table-wrap"><table class="process-table"><thead><tr><th>Processo</th><th>Cidade e vara</th><th>Partes</th><th>Situação</th><th>Última movimentação</th><th>Responsável</th></tr></thead><tbody>' + ''.join(body_rows) + '</tbody></table></div>' if body_rows else '<p>Nenhum processo encontrado com estes filtros.</p>'
+            create_html = '<details class="conversation-new"><summary>Novo processo</summary>' + form('/admin/processo', process_form_fields(None, staff_only, clients), 'Cadastrar processo') + '</details>' if can_edit else ''
+            content = '<section class="wrap section admin-workspace">' + self.admin_nav(user) + '<h1>Processos</h1><p class="muted">Acompanhe os processos judiciais do escritório e registre as movimentações. A situação e a última movimentação se atualizam a cada registro.</p><div class="panel-kpis">' + kpi_html + '</div>' + create_html + filters + '<h2>Processos <small class="result-count">' + str(total) + '</small></h2>' + table + pagination + '</section>'
+            return self.page('Processos', content, user)
+        if path == '/admin/processo':
+            if not user or user['role'] not in ('admin', 'staff'):
+                return self.forbidden()
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            raw_id = query.get('process_id', [''])[0]
+            if not raw_id.isdigit():
+                return self.error_page('Processo não encontrado', 'Não foi possível localizar este processo.', 404, user)
+            with db() as c:
+                row = c.execute("SELECT p.*,u.name AS client_name,ru.name AS responsible_name,ca.title AS case_title FROM processes p LEFT JOIN users u ON u.id=p.client_id LEFT JOIN users ru ON ru.id=p.responsible_id LEFT JOIN cases ca ON ca.id=p.case_id WHERE p.id=? AND p.deleted_at=''", (int(raw_id),)).fetchone()
+                if not row:
+                    return self.error_page('Processo não encontrado', 'Não foi possível localizar este processo.', 404, user)
+                if not process_can_view(user, row):
+                    return self.forbidden()
+                movements = c.execute("SELECT m.*,u.name AS actor_name,t.title AS task_title,t.due_at AS task_due FROM process_movements m LEFT JOIN users u ON u.id=m.actor_id LEFT JOIN tasks t ON t.id=m.task_id WHERE m.process_id=? ORDER BY m.moved_at DESC,m.id DESC", (row['id'],)).fetchall()
+                can_edit = process_can_edit(c, user, row)
+                staff_only = c.execute("SELECT id,name FROM users WHERE role IN ('staff','admin') AND active=1 AND deleted_at='' ORDER BY name").fetchall() if can_edit else []
+                clients = self.scoped_clients(c, user) if can_edit else []
+            flags = process_badge(row['situation']) + ('<span class="status-badge status-yellow">Prioritário</span>' if row['priority'] else '') + ('<span class="status-badge status-gray">Causa própria</span>' if row['own_cause'] else '')
+            meta_items = [('Cliente', row['client_name'] or 'Sem cliente vinculado'), ('Autor(es)', row['plaintiff'] or '—'), ('Réu(s)', row['defendant'] or '—'), ('Cidade', row['city'] or '—'), ('Comarca / jurisdição', row['jurisdiction'] or '—'), ('Vara / órgão', row['vara'] or '—'), ('Classe', row['class_name'] or '—'), ('Assunto', row['subject'] or '—'), ('Temas', ', '.join(process_theme_list(row['themes'])) or '—'), ('Sistema e grau', ' · '.join(x for x in (row['court_system'], row['degree']) if x) or '—'), ('Advogado / perfil', row['lawyer_profile'] or '—'), ('Responsável no escritório', row['responsible_name'] or 'Não atribuído'), ('Distribuído em', fmt_when(row['distributed_at']) if row['distributed_at'] else '—')]
+            meta = '<dl class="process-meta">' + ''.join('<div><dt>' + esc(label) + '</dt><dd>' + esc(value) + '</dd></div>' for label, value in meta_items) + '</dl>'
+            if row['case_id']:
+                meta += '<p><a class="text-link" href="/admin/caso/historico?case_id=' + str(row['case_id']) + '">Abrir o caso vinculado' + (' — ' + esc(row['case_title']) if row['case_title'] else '') + ' →</a></p>'
+            if row['notes']:
+                meta += '<p class="muted">' + esc(row['notes']) + '</p>'
+            timeline_items = []
+            for m in movements:
+                extra = ''
+                if m['task_id']:
+                    extra = '<small>Tarefa: <a class="text-link" href="/admin/tarefa?task_id=' + str(m['task_id']) + '">' + esc(m['task_title'] or 'ver tarefa') + '</a>' + (' · prazo ' + esc(fmt_when(m['task_due'])) if m['task_due'] else '') + '</small>'
+                timeline_items.append('<li><time>' + esc(fmt_when(m['moved_at'])) + '</time><strong>' + esc(m['kind']) + '</strong>' + (' <span>' + esc(m['description']) + '</span>' if m['description'] else '') + extra + '<small>' + esc(m['source'] or 'manual') + (' · ' + esc(m['actor_name']) if m['actor_name'] else '') + '</small></li>')
+            timeline = '<ol class="process-timeline">' + ''.join(timeline_items) + '</ol>' if timeline_items else '<p class="muted">Nenhuma movimentação registrada.</p>'
+            today_value = datetime.datetime.now(BR_TZ).strftime('%Y-%m-%d')
+            kind_options = ''.join('<option>' + esc(k) + '</option>' for k in PROCESS_MOVEMENT_KINDS)
+            situation_options = '<option value="">Automática (manter ou ajustar pelo tipo)</option>' + ''.join('<option>' + esc(s) + '</option>' for s in PROCESS_SITUATIONS)
+            movement_form = form('/admin/processo/movimento', '<input type="hidden" name="process_id" value="' + str(row['id']) + '"><label>Tipo de movimentação<select name="kind">' + kind_options + '</select></label>' + input_field('Data', 'moved_date', today_value, 'date') + input_field('Hora (opcional)', 'moved_time', '', 'time', required=False) + '<label>Resumo<textarea name="description" maxlength="600" placeholder="Ex.: Intimação para manifestação em 15 dias"></textarea></label><label>Nova situação<select name="situation">' + situation_options + '</select></label>' + input_field('Prazo final (opcional; cria uma tarefa)', 'due_date', '', 'date', required=False), 'Registrar movimentação') if can_edit else '<p class="muted">Consulta disponível; alterações restritas ao responsável.</p>'
+            edit_html = '<details class="conversation-new"><summary>Editar dados do processo</summary>' + form('/admin/processo/editar', '<input type="hidden" name="process_id" value="' + str(row['id']) + '">' + process_form_fields(row, staff_only, clients), 'Salvar alterações') + '</details>' if can_edit else ''
+            content = '<section class="wrap section admin-workspace">' + self.admin_nav(user) + '<a class="text-link" href="/admin/processos">← Processos</a><p class="eyebrow">FICHA DO PROCESSO</p><h1>' + esc(row['case_number']) + '</h1><p class="case-meta">' + flags + '</p><div class="dashboard"><div>' + card('Dados do processo', meta) + card('Linha do tempo', timeline) + '</div><div>' + card('Registrar movimentação', movement_form) + edit_html + '</div></div></section>'
+            return self.page('Processo ' + row['case_number'], content, user)
         if path == '/admin/arquivos':
             if not user or user['role'] not in ('admin', 'staff'):
                 return self.forbidden()
@@ -5398,6 +5751,77 @@ class Handler(BaseHTTPRequestHandler):
                         notify(c, responsible_id, 'case', 'Caso atribuído a você', title, '/admin/casos', case_row['client_id'], case_id, 'case-assign-' + str(case_id) + '-' + str(responsible_id) + '-' + change_stamp)
                     self.audit_action(c, user['id'], 'editar caso', title, entity='case', entity_id=case_id, client_id=case_row['client_id'], case_id=case_id, before=before, after={'title': title, 'case_number': case_number, 'area': area, 'status': status, 'description': description, 'responsible_id': responsible_id})
                     redirect_to = '/admin/casos'
+                elif path == '/admin/processo':
+                    if user['role'] not in ('admin', 'staff') or not has_permission(c, user, 'manage_cases'):
+                        return self.forbidden()
+                    data = process_clean_fields(self, c, user, fields)
+                    if c.execute('SELECT 1 FROM processes WHERE case_number=?', (data['case_number'],)).fetchone():
+                        raise ValidationError('Já existe um processo cadastrado com este número.')
+                    process_id = c.execute("INSERT INTO processes(case_number,court_system,degree,city,jurisdiction,vara,class_name,subject,plaintiff,defendant,client_id,case_id,lawyer_profile,responsible_id,situation,priority,own_cause,distributed_at,notes,source,created_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'manual',?)", (data['case_number'], data['court_system'], data['degree'], data['city'], data['jurisdiction'], data['vara'], data['class_name'], data['subject'], data['plaintiff'], data['defendant'], data['client_id'], data['case_id'], data['lawyer_profile'], data['responsible_id'], data['situation'], data['priority'], data['own_cause'], data['distributed_at'], data['notes'], user['id'])).lastrowid
+                    if data['themes']:
+                        c.execute('UPDATE processes SET themes=?,themes_manual=1 WHERE id=?', (data['themes'], process_id))
+                    else:
+                        c.execute('UPDATE processes SET themes=? WHERE id=?', (process_themes_from_row(data['subject'], data['class_name'], data['defendant']), process_id))
+                    if data['distributed_at']:
+                        add_process_movement(c, c.execute('SELECT * FROM processes WHERE id=?', (process_id,)).fetchone(), data['distributed_at'], 'Distribuição', '', 'manual', user['id'])
+                    self.audit_action(c, user['id'], 'criar processo', data['case_number'], entity='process', entity_id=process_id, client_id=data['client_id'], case_id=data['case_id'], after=data)
+                    redirect_to = '/admin/processo?process_id=' + str(process_id)
+                elif path == '/admin/processo/editar':
+                    process_id = to_int(fields, 'process_id')
+                    row = c.execute("SELECT * FROM processes WHERE id=? AND deleted_at=''", (process_id,)).fetchone()
+                    if not row:
+                        raise ValidationError('Processo não encontrado.')
+                    if user['role'] not in ('admin', 'staff') or not process_can_edit(c, user, row):
+                        return self.forbidden()
+                    data = process_clean_fields(self, c, user, fields, current=row)
+                    if c.execute('SELECT 1 FROM processes WHERE case_number=? AND id<>?', (data['case_number'], process_id)).fetchone():
+                        raise ValidationError('Já existe outro processo com este número.')
+                    before = {key: row[key] for key in data}
+                    c.execute('UPDATE processes SET case_number=?,court_system=?,degree=?,city=?,jurisdiction=?,vara=?,class_name=?,subject=?,plaintiff=?,defendant=?,client_id=?,case_id=?,lawyer_profile=?,responsible_id=?,situation=?,priority=?,own_cause=?,distributed_at=?,notes=?,updated=CURRENT_TIMESTAMP WHERE id=?', (data['case_number'], data['court_system'], data['degree'], data['city'], data['jurisdiction'], data['vara'], data['class_name'], data['subject'], data['plaintiff'], data['defendant'], data['client_id'], data['case_id'], data['lawyer_profile'], data['responsible_id'], data['situation'], data['priority'], data['own_cause'], data['distributed_at'], data['notes'], process_id))
+                    if data['themes'] != (row['themes'] or ''):
+                        c.execute('UPDATE processes SET themes=?,themes_manual=1 WHERE id=?', (data['themes'], process_id))
+                    self.audit_action(c, user['id'], 'editar processo', data['case_number'], entity='process', entity_id=process_id, client_id=data['client_id'], case_id=data['case_id'], before=before, after=data)
+                    redirect_to = '/admin/processo?process_id=' + str(process_id)
+                elif path == '/admin/processo/movimento':
+                    process_id = to_int(fields, 'process_id')
+                    row = c.execute("SELECT * FROM processes WHERE id=? AND deleted_at=''", (process_id,)).fetchone()
+                    if not row:
+                        raise ValidationError('Processo não encontrado.')
+                    if user['role'] not in ('admin', 'staff') or not process_can_edit(c, user, row):
+                        return self.forbidden()
+                    kind = str(fields.get('kind', ''))
+                    if kind not in PROCESS_MOVEMENT_KINDS:
+                        raise ValidationError('Tipo de movimentação inválido.')
+                    description = text_field(fields, 'description', 600)
+                    moved_date = str(fields.get('moved_date', '')).strip()
+                    moved_time = str(fields.get('moved_time', '')).strip()
+                    try:
+                        datetime.datetime.strptime(moved_date, '%Y-%m-%d')
+                        if moved_time:
+                            datetime.datetime.strptime(moved_time, '%H:%M')
+                    except ValueError:
+                        raise ValidationError('Informe uma data e hora válidas.')
+                    moved_at = moved_date + (' ' + moved_time if moved_time else '')
+                    new_situation = str(fields.get('situation', '')).strip()
+                    if new_situation and new_situation not in PROCESS_SITUATIONS:
+                        raise ValidationError('Situação inválida.')
+                    due = task_due_from_fields({'due_date': fields.get('due_date', '')})
+                    movement_id = add_process_movement(c, row, moved_at, kind, description, 'manual', user['id'], new_situation)
+                    task_id = None
+                    if due:
+                        assigned = row['responsible_id'] or user['id']
+                        task_title = ('Prazo: ' + kind + ' — ' + row['case_number'])[:180]
+                        task_id = c.execute("INSERT INTO tasks(title,description,client_id,case_id,assigned_to,created_by,due_at,priority,status) VALUES(?,?,?,?,?,?,?,'alta','pendente')", (task_title, description or ('Processo ' + row['case_number']), row['client_id'], row['case_id'], assigned, user['id'], due)).lastrowid
+                        c.execute('UPDATE process_movements SET task_id=? WHERE id=?', (task_id, movement_id))
+                        if assigned != user['id']:
+                            notify(c, assigned, 'task', 'Nova tarefa atribuída', task_title + ' — prazo ' + fmt_when(due), '/admin/tarefa?task_id=' + str(task_id), row['client_id'], row['case_id'], 'task-' + str(task_id) + '-u' + str(assigned))
+                    if row['case_id']:
+                        touch_case(c, row['case_id'])
+                        case_event(c, row['case_id'], user['id'], 'process_movement', kind + (' — ' + description if description else ''), visible_to_client=0)
+                    if row['responsible_id'] and row['responsible_id'] != user['id']:
+                        notify(c, row['responsible_id'], 'case', 'Nova movimentação no processo', row['case_number'] + ': ' + kind, '/admin/processo?process_id=' + str(process_id), row['client_id'], row['case_id'], 'process-mov-' + str(movement_id) + '-u' + str(row['responsible_id']))
+                    self.audit_action(c, user['id'], 'movimentar processo', row['case_number'] + ' — ' + kind, entity='process', entity_id=process_id, client_id=row['client_id'], case_id=row['case_id'], after={'kind': kind, 'description': description, 'moved_at': moved_at, 'situation': new_situation, 'task_id': task_id})
+                    redirect_to = '/admin/processo?process_id=' + str(process_id)
                 elif path == '/admin/seguranca/iniciar':
                     if not is_super(user):
                         return self.forbidden()
